@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from Kook.Core import KookAdapter
+from KookAdapter.Core import KookAdapter
 
 
 @pytest.fixture

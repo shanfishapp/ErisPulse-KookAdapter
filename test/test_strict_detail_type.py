@@ -4,7 +4,7 @@
 group_id/channel_id/guild_id 字段取值不变；私聊不受影响。
 """
 
-from Kook.Converter import KookAdapterConverter
+from KookAdapter.Converter import KookAdapterConverter
 
 
 def _convert(strict=None, channel_type="GROUP", extra=None):
@@ -66,6 +66,6 @@ def test_strict_true_private_unaffected():
 
 
 def test_config_field_default_false():
-    from Kook.Core import KookGlobalConfig
+    from KookAdapter.Core import KookGlobalConfig
 
     assert KookGlobalConfig().strict_detail_type is False

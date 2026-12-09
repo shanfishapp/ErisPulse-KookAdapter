@@ -1,5 +1,11 @@
 # 更新日志
 
+## [未发布]
+
+- 包目录由 `Kook` 更名为 `KookAdapter`，与项目名去 `ErisPulse-` 前缀一致。entry-point 平台注册名 `kook` 不变，模块路径改为 `KookAdapter:KookAdapter`；配置节、适配器名称与事件/动作行为均不变。
+- 旧包名 `Kook` 保留为兼容垫片，作为独立顶层包继续随 wheel 打包：`from Kook import KookAdapter`、`from Kook.Core import ...` 等旧导入路径仍可用，且与新包指向同一对象；导入旧包时发出 `DeprecationWarning`，下个大版本移除。
+- 迁移指引：`from Kook import KookAdapter` → `from KookAdapter import KookAdapter`；`Kook.Core` / `Kook.Converter` / `Kook.CallApi` → `KookAdapter.Core` / `KookAdapter.Converter` / `KookAdapter.CallApi`。
+
 ## [4.3.6] - 2026/12/09
 
 - 新增全局配置开关 `strict_detail_type`（默认 `false`）。开启后 GROUP 频道消息事件 `detail_type` 由 `group` 改为 `channel`；`group_id`、`channel_id`、`guild_id` 等字段取值不变，私聊不受影响。开关在适配器启动构造转换器时读取一次，修改后需重启生效。默认关闭保持旧行为，旧下游零影响。

@@ -4,7 +4,7 @@ GROUP 频道消息：group_id 与 channel_id 同为 d.target_id；
 guild_id 取自 d.extra.guild_id，事件未携带时不产生该字段。
 """
 
-from Kook.Converter import KookAdapterConverter
+from KookAdapter.Converter import KookAdapterConverter
 
 
 def _convert(extra=None, channel_type="GROUP"):

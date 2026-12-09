@@ -14,11 +14,11 @@ dependencies = []
 "homepage" = "https://github.com/shanfishapp/ErisPulse-KookAdapter"
 
 [project.entry-points."erispulse.adapter"]
-"kook" = "Kook:KookAdapter"
+"kook" = "KookAdapter:KookAdapter"
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["Kook"]
+packages = ["KookAdapter", "Kook"]
