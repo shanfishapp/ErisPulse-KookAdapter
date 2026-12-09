@@ -1,6 +1,6 @@
 # 更新日志
 
-## [未发布]
+## [4.3.7] - 2026/12/09
 
 - 包目录由 `Kook` 更名为 `KookAdapter`，与项目名去 `ErisPulse-` 前缀一致。entry-point 平台注册名 `kook` 不变，模块路径改为 `KookAdapter:KookAdapter`；配置节、适配器名称与事件/动作行为均不变。
 - 旧包名 `Kook` 保留为兼容垫片，作为独立顶层包继续随 wheel 打包：`from Kook import KookAdapter`、`from Kook.Core import ...` 等旧导入路径仍可用，且与新包指向同一对象；导入旧包时发出 `DeprecationWarning`，下个大版本移除。
