@@ -11,11 +11,16 @@ from ErisPulse.Core.Bases import BaseConverter
 
 
 class KookAdapterConverter(BaseConverter):
-    def __init__(self):
+    def __init__(self, strict_detail_type: bool = False):
+        """
+        :param strict_detail_type: True 时 GROUP 频道消息 detail_type=channel；
+                                   False 时保持 group。构造后固定，不随配置热更新。
+        """
         super().__init__(platform="kook")
         from ErisPulse.Core import logger
         self.logger = logger.get_child("KookAdapterConverter")
         self.bot_id = ""
+        self.strict_detail_type = strict_detail_type
 
     def set_bot_id(self, bot_id: str):
         self.bot_id = bot_id
@@ -53,6 +58,8 @@ class KookAdapterConverter(BaseConverter):
             if channel_type == "PERSON":
                 onebot_data["detail_type"] = "private"
             elif channel_type == "GROUP":
+                if self.strict_detail_type:
+                    onebot_data["detail_type"] = "channel"
                 onebot_data["group_id"] = d.get("target_id", "")
                 # Kook 平台频道消息需要使用频道ID作为发送目标
                 onebot_data["channel_id"] = d.get("target_id", "")

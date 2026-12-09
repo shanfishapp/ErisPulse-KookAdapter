@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 from ErisPulse.Core import client
 from ErisPulse.Core.Bases.adapter import BaseAdapter
-from ErisPulse.Core.Bases import BotAccountConfig
+from ErisPulse.Core.Bases import BaseConfig, BotAccountConfig
 from ErisPulse.Core.Bases.websocket import WSMessage
 
 from .CallApi import CallApi
@@ -90,6 +90,20 @@ MIN_FRAMEWORK_VERSION = (2, 7, 1)
 
 
 @dataclass
+class KookGlobalConfig(BaseConfig):
+    """Kook 适配器全局配置"""
+
+    strict_detail_type: bool = field(
+        default=False,
+        metadata={
+            "description": "开启后频道类事件 detail_type 使用 channel（需重启生效），默认关闭保持 group 兼容",
+            "required": False,
+            "ui": {"widget": "switch", "group": "basic", "order": 1},
+        },
+    )
+
+
+@dataclass
 class KookAccountConfig(BotAccountConfig):
     token: str = field(
         default="",
@@ -121,6 +135,7 @@ class KookAdapter(BaseAdapter):
     """Kook 适配器（多账户）"""
 
     AccountConfigClass = KookAccountConfig
+    ConfigClass = KookGlobalConfig
 
     def __init__(self, sdk_ref=None):
         super().__init__(sdk_ref)
@@ -236,7 +251,8 @@ class KookAdapter(BaseAdapter):
             bot_id = self._infer_bot_id(account)
             rt["bot_id"] = bot_id
 
-            converter = KookAdapterConverter()
+            # converter 仅在启动时构造一次，strict_detail_type 修改后需重启生效
+            converter = KookAdapterConverter(strict_detail_type=self.cfg.strict_detail_type)
             converter.set_bot_id(bot_id)
             rt["converter"] = converter
 
