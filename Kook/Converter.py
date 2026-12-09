@@ -56,6 +56,10 @@ class KookAdapterConverter(BaseConverter):
                 onebot_data["group_id"] = d.get("target_id", "")
                 # Kook 平台频道消息需要使用频道ID作为发送目标
                 onebot_data["channel_id"] = d.get("target_id", "")
+                # extra.guild_id 为频道消息携带的服务器标识，事件未携带时不产生该字段
+                guild_id = extra.get("guild_id", "")
+                if guild_id:
+                    onebot_data["guild_id"] = str(guild_id)
                 
             mentions = extra.get("mention", [])
             if mentions:
