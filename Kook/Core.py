@@ -1,3 +1,5 @@
+"""Kook 多账户连接、消息发送与 OneBot12 动作映射。"""
+
 import asyncio
 import json
 import zlib
@@ -81,7 +83,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.3"
+__version__ = "4.3.4"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -749,6 +751,10 @@ class KookAdapter(BaseAdapter):
             return r
 
         async def get_user_info(self, user_id: str) -> dict:
+            """查询用户信息，未提供的用户备注返回空字符串。
+            :param user_id: [str] 用户标识。
+            :return: [dict] 标准用户信息响应或平台失败响应。
+            """
             r = await self._api.request("POST", "/user/view", {"user_id": str(user_id)})
             if r.get("status") != "ok":
                 return r
@@ -757,6 +763,7 @@ class KookAdapter(BaseAdapter):
                 "user_id": str(u.get("id", user_id)),
                 "user_name": u.get("username", ""),
                 "user_displayname": u.get("nickname") or u.get("username", ""),
+                "user_remark": "",
                 "user_avatar": u.get("avatar", ""),
                 "bot": bool(u.get("bot", False)),
             }
@@ -818,7 +825,18 @@ class KookAdapter(BaseAdapter):
             }
             return r
 
-        async def get_channel_list(self, guild_id: str, page: int = 1, page_size: int = 50) -> dict:
+        async def get_channel_list(
+            self, guild_id: str, page: int = 1, page_size: int = 50, *, joined_only: bool = False
+        ) -> dict:
+            """查询服务器频道，当前实现不支持按加入状态筛选。
+            :param guild_id: [str] 服务器标识。
+            :param page: [int] 平台分页页码，默认 1。
+            :param page_size: [int] 平台每页条数，默认 50。
+            :param joined_only: [bool] 默认 False；True 返回 10004，不请求平台。
+            :return: [dict] 标准频道列表响应或失败响应。
+            """
+            if joined_only:
+                return self._adapter.make_error(retcode=10004, message="当前实现不支持 joined_only=True")
             r = await self._api.request(
                 "POST",
                 "/channel/list",
