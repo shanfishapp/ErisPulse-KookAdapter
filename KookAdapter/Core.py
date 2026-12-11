@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict
@@ -83,7 +84,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.7"
+__version__ = "4.3.8"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -136,6 +137,32 @@ class KookAdapter(BaseAdapter):
 
     AccountConfigClass = KookAccountConfig
     ConfigClass = KookGlobalConfig
+
+    # ------------------------------------------------------------------
+    # 连接行为参数（集中定义；数值变更影响此处列出的调用点）
+    # ------------------------------------------------------------------
+    # 指数退避基数（秒）：_connect_account 在连续失败/短会话后的首次等待
+    RECONNECT_BASE_DELAY = 1.0
+    # 指数退避上限（秒）：_reconnect_delay 的基数封顶值
+    RECONNECT_MAX_DELAY = 60.0
+    # 退避抖动比例：_reconnect_delay 在基数上叠加 [0, 基数*比例) 的随机量
+    RECONNECT_JITTER_RATIO = 0.3
+    # 连续失败阈值：_connect_account 达到该次数后转入冷却等待
+    RECONNECT_COOLDOWN_AFTER = 8
+    # 冷却时长（秒）：_reconnect_delay 达阈值时返回；冷却结束后计数归零重新试探
+    RECONNECT_COOLDOWN_DELAY = 300.0
+    # 会话稳定阈值（秒）：_connect_account 会话持续超过该值后重置退避计数
+    STABLE_SESSION_SECONDS = 60.0
+    # 心跳发送间隔（秒）：_send_heartbeat
+    HEARTBEAT_INTERVAL = 30.0
+    # 心跳 PONG[3] 等待超时（秒）：_send_heartbeat；超时判定半开连接并触发重连
+    HEARTBEAT_PONG_TIMEOUT = 10.0
+    # 接收空闲超时（秒）：_receive_messages；期间无任何数据判定半开连接并触发重连
+    RECV_IDLE_TIMEOUT = 90.0
+    # HELLO[1] 等待超时（秒）：_wait_server_hello
+    HELLO_WAIT_TIMEOUT = 6.0
+    # RESUME[6] 应答等待超时（秒）：_try_resume
+    RESUME_WAIT_TIMEOUT = 6.0
 
     def __init__(self, sdk_ref=None):
         super().__init__(sdk_ref)
@@ -223,6 +250,8 @@ class KookAdapter(BaseAdapter):
                 "converter": None,
                 "heartbeat_task": None,
                 "receive_task": None,
+                # 收到 PONG[3] 时置位，心跳等待方据此判定连接存活
+                "pong_event": asyncio.Event(),
             }
         return self._account_runtime[account_name]
 
@@ -239,7 +268,10 @@ class KookAdapter(BaseAdapter):
     # 生命周期
     # ------------------------------------------------------------------
     async def start(self):
-        """启动适配器，为每个启用的账户创建独立连接"""
+        """启动适配器，为每个启用的账户创建独立连接
+
+        :return: [None] 无返回值；缺少 token 的账户跳过。
+        """
         self._running = True
 
         for account_name, account in self.enabled_accounts.items():
@@ -274,65 +306,120 @@ class KookAdapter(BaseAdapter):
         )
 
     async def _connect_account(self, account_name: str):
-        """单个账户的连接循环（含 RESUME / HELLO / 重连）"""
+        """单个账户的连接循环（含 RESUME / HELLO / 指数退避重连）
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；``self._running`` 为 False 时退出循环。
+        """
         account = self.accounts.get(account_name)
         if not account:
             return
 
         rt = self._get_runtime(account_name)
         compress = account.compress
+        loop = asyncio.get_running_loop()
+        failures = 0
 
         while self._running:
-            ws = None
+            # 重连前显式关闭旧 websocket，避免半开连接残留
+            await self._close_current_websocket(account_name)
+            if failures > 0:
+                delay = self._reconnect_delay(failures)
+                self.logger.warning(
+                    f"[{account_name}] 连续 {failures} 次失败/短会话，{delay:.1f} 秒后重连"
+                )
+                await asyncio.sleep(delay)
+                if failures >= self.RECONNECT_COOLDOWN_AFTER:
+                    # 冷却结束：计数归零，从最短退避重新试探（不永久停止重连）
+                    failures = 0
+
+            session_start = loop.time()
             try:
-                # 尝试 RESUME（如果 sn > 0）
+                resumed = False
+                # 尝试 RESUME（如果 sn > 0）；RESUME 与新建连接共用同一退避约束
                 if rt["sn"] > 0:
                     self.logger.info(f"[{account_name}] 尝试使用 RESUME 恢复连接...")
-                    if await self._try_resume(account_name):
-                        await self._start_message_processing(account_name)
-                        continue
-                    else:
+                    resumed = await self._try_resume(account_name)
+                    if not resumed:
                         self.logger.info(f"[{account_name}] RESUME 失败，重新获取 gateway...")
                         rt["sn"] = 0
                         rt["buffer"].clear()
                         rt["need_buffer"] = False
 
-                # 全新连接（HELLO 流程）
-                url = await rt["api"].get_ws_gateway(compress)
-                ws = await client.ws_connect(url)
-                result = await self._wait_server_hello(ws, account_name)
-                if not result:
-                    self.logger.error(
-                        f"[{account_name}] 启动失败, 连接关闭, 5秒后重试"
-                    )
-                    try:
-                        await ws.close()
-                    except Exception:
-                        pass
-                    await asyncio.sleep(5)
-                    continue
+                if resumed:
+                    self.logger.info(f"[{account_name}] RESUME 成功，恢复消息处理")
+                else:
+                    # 全新连接（HELLO 流程）
+                    url = await rt["api"].get_ws_gateway(compress)
+                    ws = await client.ws_connect(url)
+                    result = await self._wait_server_hello(ws, account_name)
+                    if not result:
+                        self.logger.error(f"[{account_name}] HELLO 握手失败，连接已关闭")
+                        await self._close_websocket(ws)
+                        failures += 1
+                        continue
 
-                rt["websocket"] = ws
-                self.logger.info(f"[{account_name}] 连接成功，开始处理消息")
+                    rt["websocket"] = ws
+                    self.logger.info(f"[{account_name}] 连接成功，开始处理消息")
 
-                # 启动消息处理
                 await self._start_message_processing(account_name)
 
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                self.logger.error(f"[{account_name}] 连接异常: {e}, 5秒后重试")
-                if ws is not None:
-                    try:
-                        await ws.close()
-                    except Exception:
-                        pass
-                await asyncio.sleep(5)
+                self.logger.error(f"[{account_name}] 连接异常: {e}")
+                failures += 1
+                continue
+            finally:
+                await self._close_current_websocket(account_name)
+
+            if loop.time() - session_start >= self.STABLE_SESSION_SECONDS:
+                failures = 0
+            else:
+                failures += 1
+
+    def _reconnect_delay(self, attempt: int) -> float:
+        """计算第 attempt 次重连前的等待时长（指数退避 + 抖动 + 冷却）
+
+        :param attempt: [int] 连续失败/短会话次数，从 1 开始计数。
+        :return: [float] 等待秒数；达到 ``RECONNECT_COOLDOWN_AFTER`` 时返回冷却时长。
+        """
+        if attempt >= self.RECONNECT_COOLDOWN_AFTER:
+            return self.RECONNECT_COOLDOWN_DELAY
+        base = min(
+            self.RECONNECT_BASE_DELAY * (2 ** (attempt - 1)),
+            self.RECONNECT_MAX_DELAY,
+        )
+        return base + random.uniform(0, base * self.RECONNECT_JITTER_RATIO)
+
+    async def _close_websocket(self, ws) -> None:
+        """关闭 websocket 连接，忽略关闭过程中的异常
+
+        :param ws: [Any] websocket 连接对象。
+        :return: [None] 无返回值。
+        """
+        try:
+            await ws.close()
+        except Exception as e:
+            self.logger.debug(f"关闭 websocket 失败: {e}")
+
+    async def _close_current_websocket(self, account_name: str) -> None:
+        """关闭并置空账户当前 websocket（不存在或已关闭时无操作）
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值。
+        """
+        rt = self._get_runtime(account_name)
+        ws = rt.get("websocket")
+        rt["websocket"] = None
+        if ws is not None and not ws.closed:
+            await self._close_websocket(ws)
 
     async def _try_resume(self, account_name: str) -> bool:
-        """
-        尝试使用 RESUME[4] 恢复连接
+        """尝试使用 RESUME[4] 恢复连接
 
-        Returns:
-            bool: 是否成功恢复
+        :param account_name: [str] 账户名。
+        :return: [bool] 是否成功恢复。
         """
         rt = self._get_runtime(account_name)
         account = self.accounts.get(account_name)
@@ -349,12 +436,12 @@ class KookAdapter(BaseAdapter):
             await ws.send_text(json.dumps(resume_payload))
             self.logger.info(f"[{account_name}] 发送 RESUME[4] 信令，sn={rt['sn']}")
 
-            # 等待响应
-            msg = await asyncio.wait_for(ws.receive(), timeout=6)
+            # 等待响应（显式超时）
+            msg = await asyncio.wait_for(ws.receive(), timeout=self.RESUME_WAIT_TIMEOUT)
             raw = self._decode_ws_message(msg, account.compress)
             if raw is None:
                 self.logger.warning(f"[{account_name}] RESUME 失败，无法解析响应")
-                await ws.close()
+                await self._close_websocket(ws)
                 return False
             data = json.loads(raw)
 
@@ -367,31 +454,37 @@ class KookAdapter(BaseAdapter):
                 return True
             else:
                 self.logger.warning(f"[{account_name}] RESUME 失败，收到响应: {data}")
-                await ws.close()
+                await self._close_websocket(ws)
                 return False
         except Exception as e:
             self.logger.error(f"[{account_name}] RESUME 尝试失败: {e}")
             if ws is not None:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
+                await self._close_websocket(ws)
             return False
 
     async def _start_message_processing(self, account_name: str):
-        """启动消息处理（心跳和接收）"""
-        rt = self._get_runtime(account_name)
-        rt["heartbeat_task"] = asyncio.create_task(
-            self._send_heartbeat(account_name)
-        )
-        rt["receive_task"] = asyncio.create_task(
-            self._receive_messages(account_name)
-        )
+        """启动心跳与接收任务，任一结束即取消另一任务并返回
 
-        # 等待任务完成（连接断开时会返回）
-        await asyncio.gather(
-            rt["heartbeat_task"], rt["receive_task"], return_exceptions=True
-        )
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；连接结束时返回。
+        """
+        rt = self._get_runtime(account_name)
+        heartbeat_task = asyncio.create_task(self._send_heartbeat(account_name))
+        receive_task = asyncio.create_task(self._receive_messages(account_name))
+        tasks = {heartbeat_task, receive_task}
+        rt["heartbeat_task"] = heartbeat_task
+        rt["receive_task"] = receive_task
+
+        try:
+            # 任一任务结束（断开/半开判定）即回收另一任务，避免心跳 sleep 拖慢重连
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            rt["heartbeat_task"] = None
+            rt["receive_task"] = None
 
     def _decode_ws_message(self, msg, compress: bool = True) -> "str | None":
         """将 WSMessage 解码为字符串（处理 zlib 压缩）"""
@@ -409,11 +502,18 @@ class KookAdapter(BaseAdapter):
         return raw
 
     async def _wait_server_hello(self, websocket, account_name: str) -> bool:
-        """等待服务器发送 hello 消息"""
+        """等待服务器发送 hello 消息
+
+        :param websocket: [Any] 新建的 websocket 连接。
+        :param account_name: [str] 账户名。
+        :return: [bool] 是否完成 HELLO[1] 握手。
+        """
         account = self.accounts.get(account_name)
         compress = account.compress if account else True
         try:
-            msg = await asyncio.wait_for(websocket.receive(), timeout=6)
+            msg = await asyncio.wait_for(
+                websocket.receive(), timeout=self.HELLO_WAIT_TIMEOUT
+            )
             raw = self._decode_ws_message(msg, compress)
             if raw is None:
                 return False
@@ -431,11 +531,15 @@ class KookAdapter(BaseAdapter):
             self.logger.error(
                 f"[{account_name}] 等待服务器发送HELLO[1]信令超时, 请重试"
             )
-            await websocket.close()
+            await self._close_websocket(websocket)
             return False
 
     async def _receive_messages(self, account_name: str):
-        """持续接收消息"""
+        """持续接收消息（空闲超时判定半开连接）
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；连接关闭或判定半开时返回。
+        """
         rt = self._get_runtime(account_name)
         account = self.accounts.get(account_name)
         compress = account.compress if account else True
@@ -443,7 +547,10 @@ class KookAdapter(BaseAdapter):
 
         while self._running and websocket:
             try:
-                msg = await websocket.receive()
+                # 显式空闲超时：超过 RECV_IDLE_TIMEOUT 无任何数据视为半开连接
+                msg = await asyncio.wait_for(
+                    websocket.receive(), timeout=self.RECV_IDLE_TIMEOUT
+                )
 
                 if msg.type in (WSMessage.CLOSE, WSMessage.ERROR):
                     self.logger.warning(f"[{account_name}] WebSocket连接已关闭")
@@ -462,7 +569,8 @@ class KookAdapter(BaseAdapter):
                     # 正常消息事件
                     await self._handle_message_signal(data, account_name)
                 elif signal_type == 3:
-                    # 心跳响应（PONG）
+                    # 心跳响应（PONG）：置位供心跳任务判定连接存活
+                    rt["pong_event"].set()
                     self.logger.debug(f"[{account_name}] 收到心跳响应 PONG[3]")
                 elif signal_type == 5:
                     # 需要重连
@@ -484,6 +592,13 @@ class KookAdapter(BaseAdapter):
                         f"[{account_name}] 收到未知信令类型: {signal_type}"
                     )
 
+            except asyncio.TimeoutError:
+                self.logger.warning(
+                    f"[{account_name}] {self.RECV_IDLE_TIMEOUT:.0f} 秒内未收到任何数据，"
+                    "判定连接半开，触发重连"
+                )
+                await self._handle_reconnect_signal(account_name)
+                return
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -491,7 +606,13 @@ class KookAdapter(BaseAdapter):
                 return
 
     async def _send_heartbeat(self, account_name: str):
-        """发送心跳"""
+        """发送心跳 PING[2] 并等待 PONG[3]
+
+        等待超时视为半开连接：关闭当前 websocket 并返回，由连接循环按退避重连。
+
+        :param account_name: [str] 账户名。
+        :return: [None] 无返回值；连接关闭或 PONG 超时后返回。
+        """
         rt = self._get_runtime(account_name)
         websocket = rt["websocket"]
 
@@ -501,13 +622,26 @@ class KookAdapter(BaseAdapter):
             and not websocket.closed
         ):
             try:
+                rt["pong_event"].clear()
                 payload = {"s": 2, "sn": rt["sn"]}
                 await websocket.send_text(json.dumps(payload))
                 self.logger.debug(
                     f"[{account_name}] 发送心跳 PING[2]，sn={rt['sn']}"
                 )
                 await self.emit_meta("heartbeat", rt["bot_id"])
-                await asyncio.sleep(30)
+                try:
+                    await asyncio.wait_for(
+                        rt["pong_event"].wait(),
+                        timeout=self.HEARTBEAT_PONG_TIMEOUT,
+                    )
+                except asyncio.TimeoutError:
+                    self.logger.warning(
+                        f"[{account_name}] 心跳 PONG[3] 等待超时"
+                        f"（{self.HEARTBEAT_PONG_TIMEOUT:.0f} 秒），判定连接半开，触发重连"
+                    )
+                    await self._close_current_websocket(account_name)
+                    return
+                await asyncio.sleep(self.HEARTBEAT_INTERVAL)
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -634,7 +768,10 @@ class KookAdapter(BaseAdapter):
             )
 
     async def shutdown(self):
-        """关闭适配器，断开所有账户连接"""
+        """关闭适配器，断开所有账户连接
+
+        :return: [None] 无返回值。
+        """
         self._running = False
 
         # 取消连接任务
@@ -689,6 +826,11 @@ class KookAdapter(BaseAdapter):
         - /message/update + target_type=user -> update_direct_message (更新私信消息)
         - /message/delete + target_type=user -> delete_direct_message (删除私信消息)
         - /asset/create -> upload_file
+
+        :param endpoint: [str] OneBot12 动作端点。
+        :param _account_id: [str | None] 账户名（旧参数名，与 ``params["account_id"]`` 双兼容）。
+        :param params: 平台 API 参数。
+        :return: [dict] 标准响应或失败响应。
         """
                 # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
