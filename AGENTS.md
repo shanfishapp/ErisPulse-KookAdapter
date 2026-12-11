@@ -15,5 +15,5 @@
 
 ## 文档与发布
 - 8. 用户可感知变更更新 CHANGELOG.md 当前条目（净差异，不记过程）；platform-features.md 与实现同步
-- 9. 版本号三处一致：pyproject.toml、包内 __version__、CHANGELOG；发布走 GitHub Release 触发 python-publish.yml（PyPI trusted publishing）
+- 9. 版本号三处一致：pyproject.toml、包内 __version__、CHANGELOG；发布走上游 shanfishapp 仓——上游 GitHub Release 触发其 python-publish.yml（PyPI trusted publishing），本 fork 只同步代码与标签，不发布
 - 10. 提交信息一行 conventional+中文概述；不读改自动生成文档
