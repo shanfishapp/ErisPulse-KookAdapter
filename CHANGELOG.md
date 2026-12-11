@@ -1,5 +1,10 @@
 # 更新日志
 
+## [4.3.9] - 2026/12/11
+
+- 标准文件动作落地：`upload_file` 经 `/asset/create` 登记资源（type=url/path/data），`data.file_id` 即返回的资源 URL，可直接用作发送 `file_url`；`get_file` 对 http(s) `file_id` 原样返回 URL（type=url）或下载字节（type=data），非 http(s) `file_id` 返回 10002；分片文件动作返回 10002。
+- 语音消息（Kook type=8）转换段由 `record` 改为 OB12 标准 `audio`，`attachments.name` 可得时段内携带 `name`。
+
 ## [4.3.8] - 2026/12/11
 
 - 连接层健壮性：重连改为指数退避（1s 起、60s 封顶、叠加抖动，连续 8 次失败/短会话后冷却 300s 再试探，不永久停止）、重连前显式关闭旧连接、RESUME 同受退避约束；心跳等待 PONG 超时与 90s 接收空闲超时判定半开连接并触发重连。行为参数集中于 `KookAdapter` 类常量。

@@ -6,6 +6,7 @@ import random
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict
+from urllib.parse import unquote, urlparse
 
 from ErisPulse.Core import client
 from ErisPulse.Core.Bases.adapter import BaseAdapter
@@ -84,10 +85,23 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.8"
+__version__ = "4.3.9"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
+
+# OneBot12 分片文件动作名：Kook asset/create 为单次 multipart 上传，无分片接口（返回 retcode=10002）
+UNSUPPORTED_FILE_ACTIONS = frozenset(
+    {
+        "upload_file_fragmented",
+        "upload_file_fragmented_prepare",
+        "upload_file_fragmented_transfer",
+        "upload_file_fragmented_finish",
+        "get_file_fragmented",
+        "get_file_fragmented_prepare",
+        "get_file_fragmented_transfer",
+    }
+)
 
 
 @dataclass
@@ -825,9 +839,12 @@ class KookAdapter(BaseAdapter):
         - /message/create + target_type=user -> send_direct_message (私信消息)
         - /message/update + target_type=user -> update_direct_message (更新私信消息)
         - /message/delete + target_type=user -> delete_direct_message (删除私信消息)
-        - /asset/create -> upload_file
+        - /asset/create -> upload_asset
+        - upload_file -> upload_asset（标准文件动作，file_id 为资源 URL）
+        - get_file -> http(s) file_id 原样返回 URL / 下载字节
+        - 分片文件动作 -> retcode=10002（asset/create 无分片接口）
 
-        :param endpoint: [str] OneBot12 动作端点。
+        :param endpoint: [str] OneBot12 动作端点或标准动作名。
         :param _account_id: [str | None] 账户名（旧参数名，与 ``params["account_id"]`` 双兼容）。
         :param params: 平台 API 参数。
         :return: [dict] 标准响应或失败响应。
@@ -842,6 +859,21 @@ class KookAdapter(BaseAdapter):
                 retcode=33001,
                 message=f"账户 {account_name} 的 API 实例未初始化",
                 raw=None,
+            )
+
+        echo = params.pop("echo", None)
+        if endpoint == "upload_file":
+            return await self._handle_upload_file(api, params, echo)
+        if endpoint == "get_file":
+            return await self._handle_get_file(params, echo)
+        if endpoint in UNSUPPORTED_FILE_ACTIONS:
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10002,
+                    message=f"Kook 不支持分片文件动作: {endpoint}",
+                    raw=None,
+                ),
+                echo,
             )
 
         target_type = params.get("target_type", "group")
@@ -872,6 +904,145 @@ class KookAdapter(BaseAdapter):
                 message=f"未知的 API endpoint: {endpoint}",
                 raw=None,
             )
+
+    # ------------------------------------------------------------------
+    # 标准文件动作（upload_file / get_file）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _file_action_echo(response: dict, echo) -> dict:
+        """为文件动作响应补充 echo 字段
+
+        :param response: 标准响应字典。
+        :param echo: 回显字段（None 时不附加）。
+        :return: [dict] 原响应字典。
+        """
+        if echo:
+            response["echo"] = echo
+        return response
+
+    async def _handle_upload_file(self, api, params: Dict, echo) -> dict:
+        """标准 upload_file：经 /asset/create 登记资源，file_id 为返回的 URL
+
+        asset/create 为 multipart 上传，返回的 url 可直接用作发送 file_url。
+        type=url/path/data 分别映射 upload_asset 的 file_url/file_path/file；
+        headers/sha256 参数不消费。
+
+        :param api: 账户 CallApi 实例。
+        :param params: 动作参数（type/name/url/path/data）。
+        :param echo: 回显字段。
+        :return: [dict] 标准响应，成功时 data.file_id 与 data.url 为资源 URL；
+            参数错误 10003，平台失败透传 upload_asset 响应。
+        """
+        source_type = str(params.get("type") or "")
+        name = str(params.get("name") or "") or None
+        kwargs: Dict[str, Any] = {"filename": name}
+        if source_type == "data":
+            data = params.get("data")
+            if not isinstance(data, (bytes, bytearray)):
+                return self._file_action_echo(
+                    self.make_error(
+                        retcode=10003, message="type=data 时必须提供 data（bytes）", raw=None
+                    ),
+                    echo,
+                )
+            kwargs["file"] = bytes(data)
+        elif source_type == "path":
+            path = params.get("path")
+            if not path:
+                return self._file_action_echo(
+                    self.make_error(
+                        retcode=10003, message="type=path 时必须提供 path", raw=None
+                    ),
+                    echo,
+                )
+            kwargs["file_path"] = str(path)
+        elif source_type == "url":
+            url = params.get("url")
+            if not url:
+                return self._file_action_echo(
+                    self.make_error(
+                        retcode=10003, message="type=url 时必须提供 url", raw=None
+                    ),
+                    echo,
+                )
+            kwargs["file_url"] = str(url)
+        else:
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10003, message=f"upload_file 不支持的 type: {source_type!r}", raw=None
+                ),
+                echo,
+            )
+
+        result = await api.upload_asset(**kwargs)
+        if isinstance(result, dict) and result.get("status") == "ok":
+            data = result.get("data") or {}
+            url = data.get("url", "")
+            if url:
+                data["file_id"] = url
+        return self._file_action_echo(result, echo)
+
+    async def _handle_get_file(self, params: Dict, echo) -> dict:
+        """标准 get_file：http(s) file_id 即资源 URL
+
+        Kook 资源登记产物为 http(s) URL：type=url 原样返回该地址，
+        type=data 下载字节，type=path 无法提供本地路径（10004）；
+        非 http(s) file_id 无法解析（10002）。
+
+        :param params: 动作参数（file_id/type）。
+        :param echo: 回显字段。
+        :return: [dict] 标准响应（data.url 或 data.data，附 name）。
+        """
+        file_id = str(params.get("file_id") or "")
+        get_type = str(params.get("type") or "url").lower()
+        if not file_id:
+            return self._file_action_echo(
+                self.make_error(retcode=10003, message="get_file 缺少 file_id", raw=None),
+                echo,
+            )
+        if not file_id.startswith(("http://", "https://")):
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10002,
+                    message=f"Kook 资源仅登记为 http(s) URL，无法解析: {file_id}",
+                    raw=None,
+                ),
+                echo,
+            )
+        if get_type not in ("url", "data", "path"):
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10004, message=f"不支持的获取方式: {get_type}", raw=None
+                ),
+                echo,
+            )
+        if get_type == "path":
+            return self._file_action_echo(
+                self.make_error(
+                    retcode=10004, message="Kook 远程资源不支持本地 path 获取", raw=None
+                ),
+                echo,
+            )
+
+        name = unquote(urlparse(file_id).path.rsplit("/", 1)[-1]) or "file"
+        if get_type == "url":
+            return self._file_action_echo(
+                self.make_response(data={"url": file_id, "name": name}), echo
+            )
+
+        try:
+            resp = await client.get(file_id)
+            body = await resp.read()
+        except Exception as e:
+            self.logger.error(f"下载 Kook 资源失败: {e}")
+            return self._file_action_echo(
+                self.make_error(retcode=33001, message=f"下载文件失败: {e}", raw=None),
+                echo,
+            )
+        return self._file_action_echo(
+            self.make_response(data={"data": body, "name": name}), echo
+        )
 
     # ------------------------------------------------------------------
     # Api 类（OneBot12 标准Api动作映射）

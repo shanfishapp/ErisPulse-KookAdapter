@@ -137,7 +137,12 @@ class KookAdapterConverter(BaseConverter):
         elif kook_type == 8:
             attachments = extra.get("attachments", {})
             url = attachments.get("url", content)
-            message_segments.append({"type": "record", "data": {"file": url, "url": url}})
+            # OB12 语音段为 audio；attachments.name 可得时随段携带
+            seg_data = {"file": url, "url": url}
+            name = attachments.get("name")
+            if name:
+                seg_data["name"] = name
+            message_segments.append({"type": "audio", "data": seg_data})
         elif kook_type == 9:
             kmarkdown = extra.get("kmarkdown", {})
             raw_content = kmarkdown.get("raw_content", content)

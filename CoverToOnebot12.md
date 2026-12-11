@@ -12,7 +12,7 @@ Kook平台提供以下事件类型，可在消息处理中检测使用：
 | 图片消息 | 2 | 图片消息 | OneBot12 `message` 事件，`message` 段为 `image` |
 | 视频消息 | 3 | 视频消息 | OneBot12 `message` 事件，`message` 段为 `video` |
 | 文件消息 | 4 | 文件消息 | OneBot12 `message` 事件，`message` 段为 `file` |
-| 语音消息 | 8 | 语音消息 | OneBot12 `message` 事件，`message` 段为 `record` |
+| 语音消息 | 8 | 语音消息 | OneBot12 `message` 事件，`message` 段为 `audio`（`attachments.name` 可得时段内携带 `name`） |
 | KMarkdown消息 | 9 | KMarkdown格式消息 | OneBot12 `message` 事件，`message` 段为 `text`（提取纯文本） |
 | 卡片消息 | 10 | CardMessage卡片消息 | OneBot12 `message` 事件，`message` 段为 `json` |
 
