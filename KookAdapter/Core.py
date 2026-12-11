@@ -97,7 +97,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.10"
+__version__ = "4.3.11"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -221,7 +221,9 @@ class KookAdapter(BaseAdapter):
             from importlib.metadata import version as _pkg_version
 
             raw = _pkg_version("ErisPulse")
-        except Exception:
+        except Exception as e:
+            # 框架版本不可读（源码运行/未安装元数据）时跳过检测
+            self._get_logger().debug(f"框架版本检测跳过(无法读取版本): {e}")
             return
         try:
             if self._parse_version(raw) < MIN_FRAMEWORK_VERSION:
@@ -231,8 +233,9 @@ class KookAdapter(BaseAdapter):
                     "（BaseConverter / Api DSL / spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本号解析失败不阻断加载
+            self._get_logger().debug(f"框架版本解析失败(跳过比较): {raw!r}: {e}")
 
     def _get_config_key(self) -> str:
         return "KookAdapter"
@@ -515,7 +518,12 @@ class KookAdapter(BaseAdapter):
             rt["receive_task"] = None
 
     def _decode_ws_message(self, msg, compress: bool = True) -> "str | None":
-        """将 WSMessage 解码为字符串（处理 zlib 压缩）"""
+        """将 WSMessage 解码为字符串（处理 zlib 压缩）
+
+        :param msg: [WSMessage] 网关帧。
+        :param compress: [bool] 是否尝试 zlib 解压。
+        :return: [str | None] 解码文本；CLOSE/ERROR 帧返回 None。
+        """
         if msg.type in (WSMessage.CLOSE, WSMessage.ERROR):
             return None
         raw = msg.data
@@ -523,8 +531,9 @@ class KookAdapter(BaseAdapter):
             if compress:
                 try:
                     raw = zlib.decompress(raw)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 解压失败按未压缩字节继续解码（软降级）；不打印帧内容
+                    self.logger.debug(f"WS 帧 zlib 解压失败(按未压缩处理): {e}")
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
         return raw
@@ -696,7 +705,8 @@ class KookAdapter(BaseAdapter):
             try:
                 await rt["heartbeat_task"]
             except asyncio.CancelledError:
-                pass
+                # 等待被取消任务结束属清理路径，debug 留痕
+                self.logger.debug(f"[{account_name}] 心跳任务取消回收完成")
             rt["heartbeat_task"] = None
 
         # 关闭当前连接
@@ -704,8 +714,9 @@ class KookAdapter(BaseAdapter):
         if ws and not ws.closed:
             try:
                 await ws.close()
-            except Exception:
-                pass
+            except Exception as e:
+                # 重连前关闭失败不阻塞重连流程，引用随后置空
+                self.logger.debug(f"[{account_name}] 重连前关闭连接失败(忽略): {e}")
         rt["websocket"] = None
 
         # 清空状态
@@ -822,8 +833,9 @@ class KookAdapter(BaseAdapter):
             try:
                 if rt.get("heartbeat_task"):
                     await rt["heartbeat_task"]
-            except (asyncio.CancelledError, Exception):
-                pass
+            except (asyncio.CancelledError, Exception) as e:
+                # 关闭期任务回收属 best-effort 清理，失败不阻塞后续清理
+                self.logger.debug(f"[{account_name}] 关闭时回收心跳任务失败(忽略): {e}")
 
             ws = rt.get("websocket")
             if ws and not ws.closed:
@@ -840,8 +852,9 @@ class KookAdapter(BaseAdapter):
             bot_id = rt.get("bot_id") or account.bot_id or ""
             try:
                 await self.emit_meta("disconnect", bot_id)
-            except Exception:
-                pass
+            except Exception as e:
+                # 关闭期 disconnect meta 事件发送失败不阻塞清理
+                self.logger.debug(f"[{account_name}] 关闭时发送 disconnect meta 失败(忽略): {e}")
 
         self.logger.info("Kook适配器已关闭")
 
