@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 import mimetypes
@@ -69,6 +70,13 @@ def _sniff_extension(data: bytes) -> str:
 class CallApi:
     """Kook REST API 封装（基于 sdk.client）"""
 
+    # 429 重试次数上限：_request_with_retry（覆盖全部 Kook REST 调用点）
+    RATE_LIMIT_MAX_RETRIES = 3
+    # 429 单次等待上限（秒）：Retry-After 的钳制值
+    RATE_LIMIT_MAX_WAIT = 60.0
+    # 429 默认等待（秒）：响应未提供 Retry-After 时的兜底值
+    RATE_LIMIT_DEFAULT_WAIT = 1.0
+
     def __init__(self, adapter, token: str = ""):
         self.adapter = adapter
         self.token = token
@@ -76,6 +84,50 @@ class CallApi:
     @property
     def logger(self):
         return self.adapter.logger
+
+    def _rate_limit_wait(self, resp) -> float:
+        """解析 429 响应的退避等待秒数
+
+        读 ``Retry-After`` 响应头（秒）；缺失或非法时用
+        ``RATE_LIMIT_DEFAULT_WAIT``，结果钳制到 ``[0, RATE_LIMIT_MAX_WAIT]``。
+
+        :param resp: HTTP 响应对象（提供 headers）
+        :return: [float] 等待秒数
+        """
+        try:
+            wait = float(resp.headers.get("Retry-After"))
+        except (TypeError, ValueError, AttributeError):
+            wait = None
+        if wait is None or wait < 0:
+            wait = self.RATE_LIMIT_DEFAULT_WAIT
+        return min(wait, self.RATE_LIMIT_MAX_WAIT)
+
+    async def _request_with_retry(self, method: str, url: str, **kwargs):
+        """发起 Kook REST 请求，HTTP 429 按 Retry-After 退避重试
+
+        最多重试 ``RATE_LIMIT_MAX_RETRIES`` 次，单次等待封顶
+        ``RATE_LIMIT_MAX_WAIT``；重试耗尽后返回最后一次响应，由调用方
+        按平台失败标准化。
+
+        :param method: HTTP 方法（GET/POST）
+        :param url: 完整请求 URL
+        :param kwargs: 透传 sdk.client 的请求参数（json/params/headers/data）
+        :return: HTTP 响应对象
+        """
+        for attempt in range(self.RATE_LIMIT_MAX_RETRIES + 1):
+            if method.upper() == "GET":
+                resp = await client.get(url, **kwargs)
+            else:
+                resp = await client.post(url, **kwargs)
+            if resp.status == 429 and attempt < self.RATE_LIMIT_MAX_RETRIES:
+                wait = self._rate_limit_wait(resp)
+                self.logger.warning(
+                    f"Kook API 限流(429)，{wait}秒后重试（第 {attempt + 1} 次）: {url}"
+                )
+                await asyncio.sleep(wait)
+                continue
+            return resp
+        return resp
 
     def _headers(self) -> dict:
         return {
@@ -172,8 +224,7 @@ class CallApi:
 
         self.logger.debug(f"send_message payload: {payload}")
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/message/create",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/message/create",
             json=payload,
             headers=self._headers(),
         )
@@ -210,8 +261,7 @@ class CallApi:
             if value is not None:
                 payload[key] = value
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/direct-message/create",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/direct-message/create",
             json=payload,
             headers=self._headers(),
         )
@@ -243,8 +293,7 @@ class CallApi:
             if value is not None:
                 payload[key] = value
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/direct-message/update",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/direct-message/update",
             json=payload,
             headers=self._headers(),
         )
@@ -262,8 +311,7 @@ class CallApi:
             if value is not None:
                 payload[key] = value
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/direct-message/delete",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/direct-message/delete",
             json=payload,
             headers=self._headers(),
         )
@@ -298,8 +346,7 @@ class CallApi:
             if value is not None:
                 payload[key] = value
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/message/update",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/message/update",
             json=payload,
             headers=self._headers(),
         )
@@ -317,8 +364,7 @@ class CallApi:
             if value is not None:
                 payload[key] = value
 
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/message/delete",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/message/delete",
             json=payload,
             headers=self._headers(),
         )
@@ -403,8 +449,7 @@ class CallApi:
             form.add_field("file", file, filename=upload_filename, content_type=content_type)
             form.add_field("file_type", file_type)
 
-            resp = await client.post(
-                "https://www.kookapp.cn/api/v3/asset/create",
+            resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/asset/create",
                 headers=self._auth_headers(),
                 data=form,
             )
@@ -461,8 +506,7 @@ class CallApi:
     async def get_ws_gateway(self, need_compress: bool = True) -> str:
         if not self.token:
             return ""
-        resp = await client.post(
-            "https://www.kookapp.cn/api/v3/gateway/index",
+        resp = await self._request_with_retry("POST", "https://www.kookapp.cn/api/v3/gateway/index",
             headers=self._headers(),
             json={"need_compress": 1 if need_compress else 0},
         )
@@ -483,9 +527,9 @@ class CallApi:
         url = f"https://www.kookapp.cn/api/v3{path}"
         try:
             if method.upper() == "GET":
-                resp = await client.get(url, params=params or {}, headers=self._headers())
+                resp = await self._request_with_retry("GET", url, params=params or {}, headers=self._headers())
             else:
-                resp = await client.post(url, json=params or {}, headers=self._headers())
+                resp = await self._request_with_retry("POST", url, json=params or {}, headers=self._headers())
             raw = await resp.json()
             return self._standardize(raw)
         except Exception as e:

@@ -1,5 +1,9 @@
 # 更新日志
 
+## [4.3.10] - 2026/12/11
+
+- 协议健壮性：全部 Kook REST 调用遇 HTTP 429 按 `Retry-After` 退避重试（最多 3 次、单次等待封顶 60s、缺失时兜底 1s）；text/markdown 超过 5000 字符按阈值顺序分片发送（修饰仅作用首片，卡片与媒体不分片），行为参数集中于类常量。
+
 ## [4.3.9] - 2026/12/11
 
 - 标准文件动作落地：`upload_file` 经 `/asset/create` 登记资源（type=url/path/data），`data.file_id` 即返回的资源 URL，可直接用作发送 `file_url`；`get_file` 对 http(s) `file_id` 原样返回 URL（type=url）或下载字节（type=data），非 http(s) `file_id` 返回 10002；分片文件动作返回 10002。

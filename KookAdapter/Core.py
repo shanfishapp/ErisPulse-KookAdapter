@@ -50,6 +50,18 @@ def _kmd_escape(text: str) -> str:
     return text
 
 
+def _split_text(text: str, limit: int) -> list:
+    """按 limit 字符顺序切分文本为多片；不超过 limit 时返回原单片
+
+    :param text: [str] 待切分文本。
+    :param limit: [int] 单片最大字符数（<=0 时不切分）。
+    :return: [list] 文本片列表（顺序拼接还原原文）。
+    """
+    if limit <= 0 or len(text) <= limit:
+        return [text]
+    return [text[i:i + limit] for i in range(0, len(text), limit)]
+
+
 def _build_forward_kook_card(nodes, title: str = "合并聊天记录", max_nodes: int = 40):
     """渲染合并转发为 Kook 卡片（header 标题 + 每条消息一个 section）"""
     modules = [
@@ -85,7 +97,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.3.9"
+__version__ = "4.3.10"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -177,6 +189,8 @@ class KookAdapter(BaseAdapter):
     HELLO_WAIT_TIMEOUT = 6.0
     # RESUME[6] 应答等待超时（秒）：_try_resume
     RESUME_WAIT_TIMEOUT = 6.0
+    # 文本单条最大字符数：Send.Raw_ob12 对 text/markdown 超长按此分片发送
+    TEXT_CHUNK_THRESHOLD = 5000
 
     def __init__(self, sdk_ref=None):
         super().__init__(sdk_ref)
@@ -1370,6 +1384,16 @@ class KookAdapter(BaseAdapter):
             return upload_result["data"]["url"]
 
         def Raw_ob12(self, message):
+            """发送 OneBot12 消息段
+
+            text/markdown 段超过 ``TEXT_CHUNK_THRESHOLD`` 字符时按阈值顺序
+            分片为多条消息发送，quote/mention 等修饰仅作用于首片；卡片
+            （kook_card/keyboard 组合）与媒体段不分片。返回最后一条消息的
+            标准响应。
+
+            :param message: OneBot12 消息段列表或单个消息段 dict。
+            :return: asyncio.Task（结果为标准响应字典）。
+            """
             import asyncio
 
             async def _send():
@@ -1441,9 +1465,11 @@ class KookAdapter(BaseAdapter):
                         if keyboard_rows is not None:
                             pending_text = content
                             continue
+                        contents = _split_text(content, self._adapter.TEXT_CHUNK_THRESHOLD)
                     elif seg_type == "kook_card":
                         content = json.dumps(seg_data.get("card", {}))
                         kook_type = 10
+                        contents = [content]
                     elif seg_type in ("image", "video", "file", "audio", "record"):
                         file_source = seg_data.get("file") or seg_data.get("url", "")
                         filename = seg_data.get("filename")
@@ -1454,20 +1480,23 @@ class KookAdapter(BaseAdapter):
                             )
                             continue
                         content = url
+                        contents = [content]
                     else:
                         content = str(seg_data)
+                        contents = [content]
 
-                    result = await self._adapter.call_api(
-                        endpoint="/message/create",
-                        _account_id=self.send_context.get("account_id"),
-                        target_type=self._target_type,
-                        target_id=self._target_id,
-                        content=content,
-                        type=kook_type,
-                        **({} if modifiers_used else modifiers),
-                    )
-                    modifiers_used = True
-                    results.append(result)
+                    for piece in contents:
+                        result = await self._adapter.call_api(
+                            endpoint="/message/create",
+                            _account_id=self.send_context.get("account_id"),
+                            target_type=self._target_type,
+                            target_id=self._target_id,
+                            content=piece,
+                            type=kook_type,
+                            **({} if modifiers_used else modifiers),
+                        )
+                        modifiers_used = True
+                        results.append(result)
 
                 # 有键盘未消费时，将暂存文本组装为卡片消息发送
                 if keyboard_rows is not None:
