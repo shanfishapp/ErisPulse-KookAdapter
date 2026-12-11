@@ -161,6 +161,8 @@ class KookAccountConfig(BotAccountConfig):
 class KookAdapter(BaseAdapter):
     """Kook 适配器（多账户）"""
 
+    min_sdk_version = "2.7.1"
+
     AccountConfigClass = KookAccountConfig
     ConfigClass = KookGlobalConfig
 
