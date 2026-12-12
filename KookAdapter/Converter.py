@@ -3,7 +3,6 @@ Kook Event -> OneBot V12
 标准协议转换器
 """
 
-import json
 import uuid
 import time
 
